@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
+import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -30,7 +31,13 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
+    "nexus": ["NEXUS_API_KEY", "FIREWORKS_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    # Optional Bearer key for authenticated Ollama-compatible gateways (stock
+    # local Ollama runs without one; public #1276, #1283). Only Ollama's own
+    # variable: a key meant for another OpenAI-compatible server never goes
+    # to Ollama's address ([keys] ollama = "NAME" picks another variable).
+    "ollama": ["OLLAMA_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
@@ -45,6 +52,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
     "vercel": "https://ai-gateway.vercel.sh/v1",
+    "nexus": "https://api.fireworks.ai/inference/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -61,6 +69,9 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
 }
 
+# A config file is a page of settings, not a data file: cap what is read so a
+# path that is a device or a runaway file cannot be pulled into memory.
+MAX_CONFIG_BYTES = 1024 * 1024
 CWD_CONFIG = Path("freefall.toml")
 CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
@@ -117,6 +128,49 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "reasoning_effort",
     }
 )
+
+
+NEXUS_KEYCHAIN_SOURCE = "the Nexus Keychain"
+NEXUS_KEYCHAIN_SERVICE = "FireworksAI"
+NEXUS_KEYCHAIN_ACCOUNT = "fireworks-api-key"
+SECURITY_ITEM_NOT_FOUND = 44  # exit status of /usr/bin/security
+
+
+_nexus_key: str | None = None
+
+
+def nexus_keychain_key() -> str | None:
+    """The key the Nexus CLI stored at `nexus login`, cached after lookup."""
+    return _nexus_key or refresh_nexus_keychain_key()
+
+
+def refresh_nexus_keychain_key() -> str | None:
+    """Read the Keychain again; a failed read keeps the cached key."""
+    global _nexus_key
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                NEXUS_KEYCHAIN_SERVICE,
+                "-a",
+                NEXUS_KEYCHAIN_ACCOUNT,
+                "-w",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return _nexus_key
+    if result.returncode == 0:
+        _nexus_key = result.stdout.strip() or None
+    elif result.returncode == SECURITY_ITEM_NOT_FOUND:
+        _nexus_key = None
+    return _nexus_key
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -177,7 +231,7 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = "openrouter:google/gemini-3.1-flash-lite"
+    provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
 
@@ -212,7 +266,8 @@ class Config:
     # False: every mutating command waits for the decider.
     risk_fast_path: bool = True
     # Ask before irreversible, high-risk actions (send, delete, pay,
-    # credentials). False: never ask; deny rules still apply. Only the app
+    # credentials). False: ask only before quit and close shortcuts; deny
+    # rules still apply. Only the app
     # that started this brain can turn it off per session (session.create
     # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
@@ -255,7 +310,7 @@ class Config:
     stt_early: str = "auto"
 
     # live mode (README: Live mode)
-    live_provider: str = "gemini-live:gemini-4-live"
+    live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
@@ -270,9 +325,9 @@ class Config:
     # answer with command lines fast. [ollama] think = true keeps it on for
     # every model; think = ["qwen3-vl:8b"] keeps it on for those models only.
     ollama: dict[str, Any] = field(default_factory=dict)
-    # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
-    # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
-    # "none" to turn thinking off on a server that thinks by default. "" =
+    # OpenAI-compatible servers (openai-compatible, nexus, lmstudio, vllm,
+    # and ollama with thinking kept on): sent as `reasoning_effort` when set,
+    # e.g. "none" to turn thinking off on a server that thinks by default. "" =
     # not sent. OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
 
@@ -288,12 +343,24 @@ class Config:
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
+    # Set by load_config only (INTERNAL_FIELDS): never from a config file or
+    # the environment. `named`: the settings the user chose (a config file,
+    # an FREEFALL_/FREEFALL_ variable or a flag). A planner on this
+    # computer keeps every job it did not name on this computer (public
+    # #1220, safety/egress.keep_local); `kept_local` says what that changed.
+    named: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
+    kept_local: list[str] = field(default_factory=list, repr=False, compare=False)
+    # How the app's planner choice and the user's config met (`_app_provider`).
+    provider_note: str = field(default="", repr=False, compare=False)
+
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
             value = os.environ.get(name)
             if value:
                 return value
+        if vendor == "nexus":
+            return nexus_keychain_key()
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
@@ -301,6 +368,8 @@ class Config:
         for name in self.key_envs.get(vendor, []):
             if os.environ.get(name):
                 return name
+        if vendor == "nexus" and nexus_keychain_key():
+            return NEXUS_KEYCHAIN_SOURCE
         return None
 
     def base_url(self, vendor: str) -> str:
@@ -342,7 +411,9 @@ class Config:
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
-        return {f.name: getattr(self, f.name) for f in fields(self)}
+        out = {f.name: getattr(self, f.name) for f in fields(self)}
+        out["named"] = sorted(self.named)  # JSON has no sets
+        return out
 
 
 def _checked(key: str, current: Any, value: Any) -> Any:
@@ -391,10 +462,17 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
-def _apply(cfg: Config, data: dict[str, Any]) -> None:
-    names = {f.name for f in fields(cfg)}
+INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
+
+
+def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
+    """Set what `data` names; returns the settings it set."""
+    names = {f.name for f in fields(cfg)} - INTERNAL_FIELDS
+    applied = set()
     for key, value in data.items():
         key = key.replace("-", "_")
+        if key in names or key in ("keys", "ollama"):
+            applied.add(key)
         if key in ("keys", "base_urls"):
             if not isinstance(value, dict) or not all(isinstance(item, str) for item in value.values()):
                 raise ValueError(f"config {key!r} must be a table of strings")
@@ -407,6 +485,7 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
             cfg.ollama.update(_checked_ollama(value))
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
+    return applied
 
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
@@ -466,31 +545,99 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
+# Vendors that route to another company's model: the company is the model's
+# prefix ("openrouter:google/..." goes to Google, "openrouter:anthropic/..."
+# to Anthropic), so the vendor alone does not say who gets the screen.
+ROUTING_VENDORS = frozenset({"openrouter", "vercel"})
+# Specs that wrap another spec: "structured:<provider spec>", "jev:openrouter:<model>".
+WRAPPING_VENDORS = {"structured": "structured", "jev": "jev", "typesafe": "jev"}
+
+
+def _service(spec: str) -> tuple[str, ...]:
+    """Who receives the screen for `spec`: equal for two specs only when they
+    reach the same company. A self-hosted server (ollama, lmstudio, vllm,
+    openai-compatible) or a direct vendor (openai, anthropic) is its vendor."""
+    vendor, rest = split_spec(spec)
+    if vendor in WRAPPING_VENDORS:
+        inner = _service(rest) if ":" in rest else ()
+        return (WRAPPING_VENDORS[vendor], *inner)
+    if vendor in ROUTING_VENDORS:
+        company, sep, _ = rest.partition("/")
+        return (vendor, company.strip().lower() if sep else rest.strip().lower())
+    return (vendor,)
+
+
+def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
+    """The app's planner choice against the one the user wrote (public #1276).
+    The user's model wins on the service the app chose: the app's Local
+    default must not replace the model a config file names for that server.
+    On another service the app's choice stays: the app told the user which
+    company gets the screen, and that company must not change behind it.
+    Through OpenRouter or Vercel the service is the model's company."""
+    if user_named and _service(cfg.provider) == _service(app):
+        if cfg.provider != app:
+            cfg.provider_note = f"planner {cfg.provider} from your config file or environment, not the app's {app}"
+        return
+    if user_named and cfg.provider != app:
+        cfg.provider_note = (
+            f"your config file or environment names planner {cfg.provider}, but the app chose {app} on another "
+            "service, so the app's choice is used (change it in Settings > Models)"
+        )
+    cfg.provider = app
+
+
+def load_config(
+    path: str | Path | None = None,
+    overrides: dict[str, Any] | None = None,
+    app_provider: str | None = None,
+) -> Config:
+    """Built-in defaults, then the config files, the environment and
+    `overrides`. `app_provider` is the planner the app chose (`serve
+    --app-provider`): see `_app_provider`."""
     cfg = Config()
+    named: set[str] = set()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
     for p in paths:
-        if path is None and not p.is_file():
-            continue
+        if not p.is_file():
+            if path is None:
+                continue
+            # An explicit --config that is a directory, a device or a FIFO is
+            # not a config file: /dev/zero never ends (MemoryError) and a FIFO
+            # blocks until a writer appears, so refuse the path instead of
+            # opening it.
+            if p.exists():
+                raise ConfigError(f"cannot read config {p}: not a regular file")
+            # A path that does not exist falls through: reading it reports
+            # "No such file or directory" like before.
+        elif p.stat().st_size > MAX_CONFIG_BYTES:
+            raise ConfigError(f"cannot read config {p}: larger than {MAX_CONFIG_BYTES} bytes")
         try:
             # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
             data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
-            _apply(cfg, data)
+            named |= _apply(cfg, data)
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
     for f in fields(cfg):
+        if f.name in INTERNAL_FIELDS:
+            continue
         env = f"FREEFALL_{f.name.upper()}"
         raw = os.environ.get(env)
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw, env))
+            named.add(f.name)
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
+            named.add(name)
     if overrides:
-        _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+    if app_provider and not (overrides or {}).get("provider"):
+        _app_provider(cfg, app_provider, "provider" in named)
+        named.add("provider")
+    cfg.named = frozenset(named)
     # Path("") is the current directory. Only store notes, tasks or logs
     # there if the user chose it explicitly (e.g. ".").
     if not cfg.data_dir.strip():
@@ -515,6 +662,11 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    # public #1220: a planner on this computer keeps the safety check and
+    # speech-to-text on it too, unless the user named a hosted one.
+    from .safety.egress import keep_local
+
+    cfg.kept_local = keep_local(cfg)
     return cfg
 
 

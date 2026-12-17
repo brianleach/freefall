@@ -60,7 +60,8 @@ class OpenAICompatibleProvider:
         # command line; off unless config keeps it on (is_ollama, create).
         self.think_off = think_off
         # Config reasoning_effort, only from create() below: the OpenRouter,
-        # DeepSeek and Vercel subclasses build their own and never send it.
+        # DeepSeek and Vercel subclasses build their own and never send it;
+        # Nexus passes it like the compatible servers.
         self.reasoning_effort = reasoning_effort.strip()
         self.model = model
         self.name = f"{self.vendor}:{model}"
@@ -100,6 +101,7 @@ class OpenAICompatibleProvider:
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
             base_url=self.base_url,
+            model_spec=self.name,
         ):
             if "error" in ev:
                 err = ev["error"]
@@ -110,6 +112,8 @@ class OpenAICompatibleProvider:
                 if text:
                     self.timing.mark_token()
                     yield text
+                if choice.get("finish_reason") == "length":
+                    self.timing.truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
